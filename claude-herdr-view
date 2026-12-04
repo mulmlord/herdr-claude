@@ -590,6 +590,10 @@ class RosterTile(Tile):
                     self.sel = self.rows[i].get("key")
                     self.toggle()
         k = re.sub(r"\x1b\[<[\d;]+[Mm]", "", k)
+        if "\x1b[5~" in k:
+            self.scroll_to(self.scroll - 3)
+        if "\x1b[6~" in k:
+            self.scroll_to(self.scroll + 3)
         if "\x1b[A" in k or "k" in k:
             self.move(-1)
         if "\x1b[B" in k or "j" in k:
@@ -653,6 +657,7 @@ class BoardTile(Tile):
         self.path, self.pid = spec["roster"], spec.get("pid")
         self.mtime, self.nodes, self.feeds = 0, [], {}
         self.sel, self.detail = None, None
+        self.scroll, self.stick, self.max_scroll = 0, True, 0
         self.frame_at = 0.0
         title("◉ agents")
         sys.stdout.write("\033[?1000h\033[?1006h")
@@ -722,8 +727,12 @@ class BoardTile(Tile):
             self.dirty = False
             return
         self.detail = None
-        body_rows = max(0, min(hb.CELL_H, rows) - 3)  # cells have a fixed size
-        frame = hb.render(self.nodes_now(cols, body_rows), cols, rows, selected=self.sel)
+        n = len(self.nodes)
+        _, _, ch, tot, fit, _ = hb.grid(max(1, n), cols, rows)
+        self.max_scroll = max(0, tot - fit)
+        if self.stick or self.scroll > self.max_scroll:
+            self.scroll = self.max_scroll  # follow the newest rows until scrolled up by hand
+        frame = hb.render(self.nodes_now(cols, max(0, ch - 3)), cols, rows, selected=self.sel, scroll=self.scroll)
         sys.stdout.write("\033[?25l\033[1;1H" + "\n\033[0m".join(frame[:rows]).replace("\n", "\033[K\n") + "\033[0m")
         sys.stdout.flush()
         self.dirty = False
@@ -733,7 +742,18 @@ class BoardTile(Tile):
         if not ordered:
             return
         i = ordered.index(self.sel) if self.sel in ordered else 0
-        self.sel = ordered[max(0, min(len(ordered) - 1, i + d))]
+        i = max(0, min(len(ordered) - 1, i + d))
+        self.sel = ordered[i]
+        cols, rows = size()  # keep the selected cell in view
+        c, _, _, tot, fit, _ = hb.grid(len(ordered), cols, rows)
+        if i // c < self.scroll:
+            self.scroll_to(i // c)
+        elif i // c >= self.scroll + fit:
+            self.scroll_to(i // c - fit + 1)
+
+    def scroll_to(self, row):
+        self.scroll = max(0, min(self.max_scroll, row))
+        self.stick = self.scroll >= self.max_scroll
 
     def keys(self, k):
         if not k:
@@ -749,13 +769,15 @@ class BoardTile(Tile):
         for b, x, y, kind in re.findall(r"\x1b\[<(\d+);(\d+);(\d+)([Mm])", k):
             b, x, y = int(b), int(x), int(y)
             if b == 64:
-                self.step(-1)
+                self.scroll_to(self.scroll - 1)
             elif b == 65:
-                self.step(1)
+                self.scroll_to(self.scroll + 1)
             elif b == 0 and kind == "M":
                 nodes = hb.order(self.nodes)
-                pos, _, _ = hb.place(nodes, cols, rows) if nodes else ({}, 0, 0)
+                pos, _, _ = hb.place(nodes, cols, rows, self.scroll) if nodes else ({}, 0, 0)
                 for n in nodes:
+                    if n["code"] not in pos:
+                        continue
                     cx, cy, cw, ch = pos[n["code"]]
                     if cx < x <= cx + cw and cy < y <= cy + ch:
                         self.sel = n["code"]
