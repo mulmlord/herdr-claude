@@ -17,6 +17,9 @@ Started with a JSON spec file (deleted once read). Modes:
   roster  the session's family tree, live, from the roster.json the watcher keeps; rows
           open and close tiles (see RosterTile). "popup": true for the prefix+a popup.
           {"mode": "roster", "roster", "pid", "popup"}
+  board   the session's agents as cells of one square grid, parents linked by arrows
+          (herdr_board.py); Enter opens an agent full screen, Esc goes back.
+          {"mode": "board", "roster", "pid"}
   loop    a grind loop: whichever of its headless sessions <group>-<n> runs, then the
           next, streamed; finished once the loop's driver unit has stopped (or, without
           one, after 10 idle minutes), and then it closes its whole tab.
@@ -39,6 +42,9 @@ import sys
 import termios
 import time
 import tty
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import herdr_board as hb  # noqa: E402
 
 LINGER = int(os.environ.get("CLAUDE_HERDR_LINGER") or 60)
 TICK = 0.25
@@ -603,6 +609,172 @@ class RosterTile(Tile):
         return False  # the watcher closes the roster; the popup closes on q or Esc
 
 
+
+class Feed(Tile):
+    """One agent's recent output (also the full-screen view of it)."""
+
+    def __init__(self, node):
+        super().__init__()
+        self.node = node
+        self.model = ""
+        self.follow = Follow(node["transcript"], self.emit, skip_to=40) if node.get("transcript") else None
+        self.model_at = 0.0
+
+    def header(self, cols):
+        n = self.node
+        chip = hb.model_name(self.model)
+        left = f" {n['shape']} {n['code']}  {n.get('title') or ''}"
+        right = f"{chip + ' · ' if chip else ''}{n.get('age', '')} · esc back "
+        return self.bar(cols, n["color"], left, right)
+
+    def refresh_model(self):
+        if time.time() - self.model_at < 3 or not self.node.get("transcript"):
+            return
+        self.model_at = time.time()
+        try:
+            with open(self.node["transcript"], "rb") as f:
+                f.seek(0, 2)
+                f.seek(max(0, f.tell() - 65536))
+                hits = re.findall(rb'"model":"(claude-[a-z0-9-]+)"', f.read())
+            if hits:
+                self.model = hits[-1].decode()
+        except OSError:
+            pass
+
+
+class BoardTile(Tile):
+    """Every agent of the session as a cell of a square grid (herdr_board.render);
+    arrows or the wheel select, Enter or a click opens the agent full screen, Esc back."""
+
+    LINGER_ROWS = 90  # s a finished agent stays on the board
+
+    def __init__(self, spec):
+        super().__init__()
+        self.path, self.pid = spec["roster"], spec.get("pid")
+        self.mtime, self.nodes, self.feeds = 0, [], {}
+        self.sel, self.detail = None, None
+        self.frame_at = 0.0
+        title("◉ agents")
+        sys.stdout.write("\033[?1000h\033[?1006h")
+        sys.stdout.flush()
+
+    def handles_q(self):
+        return self.detail is not None
+
+    def load(self):
+        try:
+            m = os.path.getmtime(self.path)
+            if m == self.mtime:
+                return False
+            with open(self.path) as f:
+                rows = json.load(f).get("rows") or []
+        except (OSError, ValueError):
+            return False
+        self.mtime = m
+        now = time.time()
+        nodes = []
+        for r in rows:
+            if r.get("shape") == "$" or not r.get("transcript"):
+                continue
+            if r.get("state") != "run" and r.get("done_at") and now - r["done_at"] > self.LINGER_ROWS:
+                continue
+            nodes.append({"code": r["code"], "shape": r["shape"], "color": r["color"], "parent": r.get("parent"),
+                          "title": r.get("description") or "", "state": r.get("state"), "transcript": r["transcript"],
+                          "action": r.get("action") or "", "started": r.get("started"), "key": r["key"]})
+        self.nodes = nodes
+        for n in nodes:
+            if n["code"] not in self.feeds:
+                self.feeds[n["code"]] = Feed(n)
+            self.feeds[n["code"]].node = n
+        self.feeds = {k: v for k, v in self.feeds.items() if any(n["code"] == k for n in nodes)}
+        if self.sel not in self.feeds:
+            self.sel = hb.order(nodes)[0]["code"] if nodes else None
+        self.dirty = True
+        return True
+
+    def pump(self):
+        got = self.load()
+        for code, f in self.feeds.items():
+            if f.follow and f.follow.pump():
+                got = True
+            f.refresh_model()
+        if got or int(time.time()) != int(self.frame_at):
+            self.dirty = True
+        return got
+
+    def nodes_now(self, cols, h):
+        out = []
+        for n in self.nodes:
+            f = self.feeds.get(n["code"])
+            n = dict(n, age=ago(n.get("started")), model=f.model if f else "")
+            room = max(0, h)
+            n["body"] = [l for l in f.lines if l][-room:] if f and room else []
+            out.append(n)
+        return out
+
+    def draw(self):
+        cols, rows = size()
+        self.frame_at = time.time()
+        if self.detail and self.detail in self.feeds:
+            f = self.feeds[self.detail]
+            f.node = dict(f.node, age=ago(f.node.get("started")))
+            f.draw()
+            self.dirty = False
+            return
+        self.detail = None
+        _, _, gh = 0, 0, rows
+        c, r = hb.dims(max(1, len(self.nodes)), cols, rows)
+        body_rows = max(0, (rows - (r - 1) * hb.GUT_Y) // r - 3)
+        frame = hb.render(self.nodes_now(cols, body_rows), cols, rows, selected=self.sel)
+        sys.stdout.write("\033[?25l\033[1;1H" + "\n\033[0m".join(frame[:rows]).replace("\n", "\033[K\n") + "\033[0m")
+        sys.stdout.flush()
+        self.dirty = False
+
+    def step(self, d):
+        ordered = [n["code"] for n in hb.order(self.nodes)]
+        if not ordered:
+            return
+        i = ordered.index(self.sel) if self.sel in ordered else 0
+        self.sel = ordered[max(0, min(len(ordered) - 1, i + d))]
+
+    def keys(self, k):
+        if not k:
+            return
+        if self.detail:
+            if "\x1b" == k or "q" in k:
+                self.detail, self.dirty = None, True
+            else:
+                self.feeds[self.detail].scroll(k)
+                self.dirty = True
+            return
+        cols, rows = size()
+        for b, x, y, kind in re.findall(r"\x1b\[<(\d+);(\d+);(\d+)([Mm])", k):
+            b, x, y = int(b), int(x), int(y)
+            if b == 64:
+                self.step(-1)
+            elif b == 65:
+                self.step(1)
+            elif b == 0 and kind == "M":
+                nodes = hb.order(self.nodes)
+                pos, _, _ = hb.place(nodes, cols, rows) if nodes else ({}, 0, 0)
+                for n in nodes:
+                    cx, cy, cw, ch = pos[n["code"]]
+                    if cx < x <= cx + cw and cy < y <= cy + ch:
+                        self.sel = n["code"]
+                        self.detail = n["code"]
+        k = re.sub(r"\x1b\[<[\d;]+[Mm]", "", k)
+        if "\x1b[A" in k or "\x1b[D" in k or "k" in k or "h" in k:
+            self.step(-1)
+        if "\x1b[B" in k or "\x1b[C" in k or "j" in k or "l" in k:
+            self.step(1)
+        if ("\r" in k or "\n" in k or " " in k) and self.sel in self.feeds:
+            self.detail = self.sel
+        self.dirty = True
+
+    def finished(self):
+        return False
+
+
 # --- grind loops (streamed into their own tab) -------------------------------------
 
 SESSIONS = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "sessions")
@@ -727,10 +899,10 @@ def main():
         print(f"claude-herdr-view: {e}")
         return 1
     mode = spec.get("mode")
-    tiled = mode in ("agent", "shell", "roster")
+    tiled = mode in ("agent", "shell", "roster", "board")
     if tiled:
         sys.stdout.write("\033[?1049h\033[?25l")  # own screen, no cursor
-    view = {"agent": AgentTile, "shell": ShellTile, "roster": RosterTile, "loop": LoopView}.get(mode, ShellTile)(spec)
+    view = {"agent": AgentTile, "shell": ShellTile, "roster": RosterTile, "board": BoardTile, "loop": LoopView}.get(mode, ShellTile)(spec)
     resized = [False]
     signal.signal(signal.SIGWINCH, lambda *_: resized.__setitem__(0, True))
 
@@ -758,7 +930,7 @@ def main():
 
     try:
         while True:
-            if "q" in step():
+            if "q" in step() and not (hasattr(view, "handles_q") and view.handles_q()):
                 return 0
             if not view.finished():
                 continue

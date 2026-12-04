@@ -32,17 +32,20 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+import herdr_board  # noqa: E402
 STATE = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "claude-herdr")
 EVENTS = os.path.join(STATE, "events")
 SESSIONS = os.path.join(STATE, "sessions")
 CONFIG = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
 VIEW = os.path.join(HERE, "claude-herdr-view")
 
-# Okabe-Ito: told apart with every common kind of color blindness
-PALETTE = ["#E69F00", "#56B4E9", "#009E73", "#F0E442", "#0072B2", "#D55E00", "#CC79A7", "#88CCEE"]
+# Apple's dark system colors; every cell also carries its code and shape, so the family never rests on color alone
+PALETTE = herdr_board.FAMILY
 SHAPES = {1: "●", 2: "▲", 3: "◆"}
 DEEP_SHAPE = "■"
 MAIN_SHAPE, SHELL_SHAPE = "◉", "$"
@@ -122,11 +125,7 @@ def child_code(parent_code, parent_depth, n):
 
 
 def color(family, depth):
-    base = PALETTE[family % len(PALETTE)]
-    r, g, b = (int(base[i:i + 2], 16) for i in (1, 3, 5))
-    mix = min(0.6, 0.2 * (depth - 1))
-    r, g, b = (round(c + (255 - c) * mix) for c in (r, g, b))
-    return f"#{r:02X}{g:02X}{b:02X}"
+    return herdr_board.family_color(family, depth)
 
 
 def shape(depth):
@@ -172,8 +171,8 @@ class Session:
         if not pane:
             return False
         d["roster"] = pane
-        start_view(d["sock"], pane, {"mode": "roster", "roster": os.path.join(self.dir, "roster.json"),
-                                     "pid": d["cpid"]}, f"{MAIN_SHAPE} roster")
+        start_view(d["sock"], pane, {"mode": "board", "roster": os.path.join(self.dir, "roster.json"),
+                                     "pid": d["cpid"]}, f"{MAIN_SHAPE} agents")
         alive.add(pane)
         return True
 
@@ -224,6 +223,9 @@ class Session:
             return True
         tp = inp.get("transcript_path") or d["transcript"] or ""
         at = os.path.join(tp[:-6] if tp.endswith(".jsonl") else tp, "subagents", f"agent-{aid}.jsonl")
+        if not os.path.exists(at):  # workflow agents: subagents/workflows/<run>/
+            found = glob.glob(os.path.join(glob.escape(os.path.dirname(at)), "workflows", "*", f"agent-{aid}.jsonl"))
+            at = found[0] if found else at
         meta_path = at[:-6] + ".meta.json"
         try:
             with open(meta_path) as f:
@@ -260,21 +262,11 @@ class Session:
         return True
 
     def open_agent(self, aid, alive):
-        d, a = self.d, self.d["agents"][aid]
-        pane = self.place_agent(a, alive)
-        if not pane:
+        """Every agent is a cell of the board; the board pane is its tile."""
+        a = self.d["agents"][aid]
+        if not self.ensure_column(alive):
             return False
-        a["tile"], a["hidden"] = pane, False
-        alive.add(pane)
-        p = d["agents"].get(a.get("parent") or "")
-        boss = ({"code": p["code"], "shape": shape(p["depth"]), "color": color(p["family"], p["depth"])}
-                if p else {"code": "main", "shape": MAIN_SHAPE, "color": None})
-        start_view(d["sock"], pane, {
-            "mode": "agent", "transcript": a["transcript"], "meta": a.get("meta"),
-            "done": os.path.join(self.dir, "done", aid), "pid": d["cpid"], "type": a["type"],
-            "description": a["description"], "code": a["code"], "shape": shape(a["depth"]),
-            "color": color(a["family"], a["depth"]), "boss": boss, "started": a["started"]},
-            f"{shape(a['depth'])} {a['code']} {a['description']}")
+        a["tile"], a["hidden"] = self.d["roster"], False
         return True
 
     def agent_stop(self, ev, alive):
@@ -286,6 +278,7 @@ class Session:
         return True
 
     def shell(self, ev, alive):
+        return True  # background shells are not displayed on the board
         d, inp = self.d, ev["input"]
         tid = (inp.get("tool_response") or {}).get("backgroundTaskId")
         if not tid or tid in d["shells"]:
@@ -391,7 +384,7 @@ class Session:
                 # tile nor a place in sessions.sh's list after a while is over too.
                 if a.get("done"):
                     state = "done"
-                elif aid in running or a.get("tile") in alive or now - a["started"] < 20:
+                elif aid in running or now - a["started"] < 20:
                     state = "run"
                 else:
                     state = "done"
@@ -401,6 +394,8 @@ class Session:
                              "started": (r.get("startedAt") or a["started"] * 1000) / 1000, "state": state,
                              "tile": a.get("tile") in alive, "hidden": bool(a.get("hidden")), "fork": a.get("fork"),
                              "noroom": now - a.get("noroom", 0) < 10,
+                             "parent": (d["agents"].get(a.get("parent") or "") or {}).get("code"),
+                             "transcript": a.get("transcript"), "done_at": a.get("done"),
                              "action": " ".join(str(x) for x in (act.get("tool"), act.get("detail")) if x)})
                 for sid_, s in d["shells"].items():
                     if s.get("owner_id") == aid:
@@ -412,8 +407,7 @@ class Session:
             if not s.get("owner_id"):
                 rows.append(self.shell_row(sid_, s, None, 1, alive, now))
         reset = False
-        busy = any(r["state"] == "run" for r in rows) or any(
-            x.get("tile") in alive for x in list(d["agents"].values()) + list(d["shells"].values()))
+        busy = any(r["state"] == "run" for r in rows)
         if busy:
             d["idle_since"] = now
         if d["roster"] in alive and not busy and now - d["idle_since"] > ROSTER_IDLE:

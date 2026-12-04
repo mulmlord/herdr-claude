@@ -1,5 +1,11 @@
 # herdr-claude
 
+> **Board (2026-12-03):** the tile layout below is replaced by one board pane (`herdr_board.py`,
+> view mode `board`): every agent is a cell of a square grid, parents are linked by routed arrows,
+> Enter opens an agent full screen, Esc goes back. Background shells are no longer displayed.
+> The palette is Apple's dark system colors. The sections below still describe the old tiles
+> and the index (codes, colors, shapes) and are being rewritten.
+
 Claude Code sessions in [herdr](https://herdr.dev) instead of a terminal window each: one space
 per project, one tab per session, and inside that tab a tile for every subagent and background
 shell of the session, indexed by color and shape so you can tell who works for whom.
