@@ -456,7 +456,10 @@ def main():
         sessions = widget_sessions() or [] if live or tiles.active() else []
         if not once:
             try:
-                tiles.tick(alive_by_sock, {x.get("sessionId"): x for x in sessions if isinstance(x, dict)})
+                by_sid = {x.get("sessionId"): x for x in sessions if isinstance(x, dict)}
+                where_by_sid = {x["sessionId"]: (*live[x["pid"]], x["pid"]) for x in by_sid.values()
+                                if x.get("pid") in live and x.get("sessionId")}
+                tiles.tick(alive_by_sock, by_sid, where_by_sid)
             except Exception as e:  # noqa: BLE001 — a tile bug must not take the sidebar down
                 log(f"tiles: {e!r}")
         if live:

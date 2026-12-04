@@ -722,9 +722,7 @@ class BoardTile(Tile):
             self.dirty = False
             return
         self.detail = None
-        _, _, gh = 0, 0, rows
-        c, r = hb.dims(max(1, len(self.nodes)), cols, rows)
-        body_rows = max(0, (rows - (r - 1) * hb.GUT_Y) // r - 3)
+        body_rows = max(0, min(hb.CELL_H, rows) - 3)  # cells have a fixed size
         frame = hb.render(self.nodes_now(cols, body_rows), cols, rows, selected=self.sel)
         sys.stdout.write("\033[?25l\033[1;1H" + "\n\033[0m".join(frame[:rows]).replace("\n", "\033[K\n") + "\033[0m")
         sys.stdout.flush()

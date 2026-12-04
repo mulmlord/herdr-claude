@@ -453,12 +453,44 @@ def codes(sid):
     return {aid: (f"{shape(a['depth'])} {a['code']}", a["depth"]) for aid, a in s.d["agents"].items()}
 
 
-def tick(alive_by_sock, live_by_sid):
+def synth(live_by_sid, where_by_sid, alive_by_sock, now):
+    """Workflow agents fire no SubagentStart/Stop hooks: start a tile for each running agent
+    sessions.sh lists that has none, and stop the ones it no longer lists."""
+    for sid, (sock, pane, cpid) in where_by_sid.items():
+        alive = alive_by_sock.get(sock)
+        live = live_by_sid.get(sid)
+        if alive is None or live is None:
+            continue
+        s = session(sid)
+        d = s.d
+        running = {a.get("id"): a for a in live.get("agents", []) if isinstance(a, dict) and a.get("id")}
+        for aid, a in list(d["agents"].items()):
+            if a.get("synth") and not a.get("done") and aid not in running and now - a["started"] > 20:
+                s.agent_stop({"input": {"agent_id": aid}}, alive)
+        new = [aid for aid in running if aid not in d["agents"]]
+        if not new:
+            continue
+        d["sock"], d["main"], d["cpid"] = sock, d["main"] or pane, d["cpid"] or cpid
+        d["cwd"] = d["cwd"] or live.get("cwd")
+        d["transcript"] = d["transcript"] or next(iter(glob.glob(os.path.expanduser(f"~/.claude/projects/*/{sid}.jsonl"))), None)
+        for aid in new:
+            try:
+                s.agent_start({"input": {"agent_id": aid, "agent_type": running[aid].get("type")}, "_at": now}, alive)
+                if aid in d["agents"]:
+                    d["agents"][aid]["synth"] = True
+            except (OSError, subprocess.SubprocessError, KeyError, TypeError) as e:
+                log(f"synth {aid}: {e!r}")
+        s.save()
+
+
+def tick(alive_by_sock, live_by_sid, where_by_sid=None):
     """Apply new events, keep rosters current. `alive_by_sock`: socket -> pane ids herdr
     has; `live_by_sid`: sessions.sh entries by session id."""
     os.makedirs(EVENTS, exist_ok=True)
     now = time.time()
     touched = set()
+    if where_by_sid:
+        synth(live_by_sid, where_by_sid, alive_by_sock, now)
     for path in sorted(glob.glob(os.path.join(EVENTS, "*.json"))):
         try:
             with open(path) as f:
